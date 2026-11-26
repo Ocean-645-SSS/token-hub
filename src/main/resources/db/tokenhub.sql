@@ -1,3 +1,4 @@
+SET NAMES utf8mb4;
 CREATE DATABASE IF NOT EXISTS tokenhub DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
 USE tokenhub;
 
@@ -92,8 +93,12 @@ CREATE TABLE IF NOT EXISTS local_message (
 INSERT INTO `user` (username, password_hash, status) VALUES ('demo', '$2a$10$uBzFCXGB94jqLLwE.TcRkeX8gPijz1.UMHbv7EEJDWiqTcFo3yBt6', 1)
 ON DUPLICATE KEY UPDATE password_hash = VALUES(password_hash), status = VALUES(status);
 INSERT INTO token_package (name, model_code, token_amount, price, description, suitable_scenario, stock, status) VALUES
-('GPT-4o Mini 开发包', 'gpt-4o-mini', 1000000, 19.90, '适合日常开发与原型验证。', '代码补全,聊天机器人', 1000, 1),
-('GPT-4o 专业包', 'gpt-4o', 500000, 49.90, '适合高质量推理与生产集成。', '复杂问答,内容生成', 500, 1)
+('DeepSeek Flash 开发包', 'deepseek-flash', 1000000, 19.90, '适合日常开发与原型验证。', '代码补全,聊天机器人', 1000, 1),
+('DeepSeek Pro 专业包', 'deepseek-v4-pro', 500000, 49.90, '适合高质量推理与生产集成。', '复杂问答,内容生成', 500, 1),
+('DeepSeek Flash 体验包', 'deepseek-flash', 100000, 2.90, '适合首次接入和小规模验证。', '接口调试,原型验证', 800, 1),
+('DeepSeek Flash 批量包', 'deepseek-flash', 5000000, 79.90, '适合大量短文本处理。', '文本分类,批量摘要', 300, 1),
+('DeepSeek Pro 试用包', 'deepseek-v4-pro', 100000, 12.90, '适合验证高质量问答和内容生成。', '效果评估,内容生成', 500, 1),
+('DeepSeek Pro 团队包', 'deepseek-v4-pro', 2000000, 169.90, '适合持续运行的复杂问答工作流。', '知识问答,长文分析', 200, 1)
 ON DUPLICATE KEY UPDATE name = VALUES(name);
 
 INSERT INTO seckill_activity (package_id, seckill_price, stock, start_time, end_time, status)

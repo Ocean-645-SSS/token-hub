@@ -9,6 +9,12 @@ import org.apache.ibatis.annotations.Update;
 import org.apache.ibatis.annotations.Options;
 
 public interface OrderMapper {
+    @Select("select id,order_no,package_id,order_type,original_price,pay_price,token_amount,status from orders where user_id=#{userId} order by id desc limit #{size} offset #{offset}")
+    java.util.List<Order> listForUser(@Param("userId") long userId, @Param("size") int size, @Param("offset") long offset);
+
+    @Select("select count(*) from orders where user_id=#{userId}")
+    long countForUser(@Param("userId") long userId);
+
     @Options(useGeneratedKeys = true, keyProperty = "id")
     @Insert("insert into orders(order_no,user_id,package_id,order_type,purchase_key,original_price,pay_price,token_amount,status) values(#{orderNo},#{userId},#{packageId},#{orderType},#{purchaseKey},#{originalPrice},#{payPrice},#{tokenAmount},#{status})")
     int insert(Order order);

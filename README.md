@@ -32,12 +32,20 @@ Client
 
    MySQL 初始化时会自动执行 `src/main/resources/db/tokenhub.sql`。本地测试数据库账户为 `root`，密码取自当前会话的 `TOKENHUB_MYSQL_ROOT_PASSWORD`；演示登录账户为 `demo / password`。仅用于本机开发，不能用于生产环境。
 
+   已初始化的演示库若出现套餐中文乱码，可先执行 [种子套餐编码修复脚本](src/main/resources/db/migrations/20261126-repair-demo-package-encoding.sql)，再执行初始化脚本中的套餐种子 INSERT 补齐目录。原订单关联的套餐 ID 保留，搜索索引会在应用启动或定时对账时刷新。
+
 2. 通过环境变量配置应用：
 
    ```powershell
    $env:TOKENHUB_DB_PASSWORD = $env:TOKENHUB_MYSQL_ROOT_PASSWORD
    $env:TOKENHUB_MODEL_BASE_URL = 'http://127.0.0.1:18080'
    $env:TOKENHUB_MODEL_API_KEY = 'local-mock-key'
+   ```
+
+   若现有 `.env` 直接设置了 `tokenhub.model.base-url` 或 `tokenhub.model.api-key`，可通过启动参数显式选择本地 mock：
+
+   ```powershell
+   mvn spring-boot:run '-Dspring-boot.run.arguments=--tokenhub.model.base-url=http://127.0.0.1:18080 --tokenhub.model.api-key=local-mock-key'
    ```
 
    其他可用变量包括 `TOKENHUB_DB_URL`、`TOKENHUB_REDIS_HOST`、`TOKENHUB_RABBITMQ_HOST`、`TOKENHUB_ES_URL`、`TOKENHUB_JWT_SECRET`。如需启用套餐管理写接口，将管理员用户 ID 配置到 `TOKENHUB_ADMIN_USER_IDS`，多个 ID 用逗号分隔；默认空值表示不授予任何管理员。完整默认值见 `src/main/resources/application.yaml`。
@@ -52,6 +60,10 @@ Client
 3. 安装 Apache JMeter 5.6.3 并确认 `jmeter --version` 可用；随后可按 [JMeter 运行说明](docs/jmeter/README.md)执行三个场景之一。
 
 ## 接口示例
+
+启动依赖和 Spring Boot 后，通过 [本地控制台](http://localhost:8080/console/index.html) 打开前端。前端与 API 由同一个进程提供，无需单独启动前端服务。本地种子用户可以直接登录，按「Token 套餐 → 我的订单 → 确认支付 → Token 钱包」检查购买和到账。支付后由后台异步发放额度，可在订单详情刷新状态。开发时修改 `frontend/` 后需重新运行 Maven 资源复制或重启应用。
+
+已登录用户可通过 `GET /api/orders?page=1&size=20` 获取自己的订单，列表按订单 ID 倒序排列。
 
 登录并保存返回的 `data.accessToken`：
 

@@ -5,6 +5,7 @@ import com.tokenhub.common.OrderStatus;
 import com.tokenhub.common.OrderType;
 import com.tokenhub.dto.CreateOrderRequest;
 import com.tokenhub.dto.OrderResponse;
+import com.tokenhub.dto.PageResponse;
 import com.tokenhub.entity.LocalMessage;
 import com.tokenhub.entity.Order;
 import com.tokenhub.entity.TokenPackage;
@@ -60,6 +61,12 @@ import java.util.UUID;
     }
     public void processGrant(String orderNo) { grants.handle(orderNo); }
     public OrderResponse detail(long id) { return response(ownedOrder(id, requireUser())); }
+    public PageResponse<OrderResponse> list(int page, int size) {
+        long userId = requireUser();
+        long offset = (page - 1L) * size;
+        var records = orders.listForUser(userId, size, offset).stream().map(this::response).toList();
+        return new PageResponse<>(records, page, size, orders.countForUser(userId));
+    }
     private Order ownedOrder(long id, long userId) {
         Order order = orders.findById(id);
         if (order == null || order.getUserId() != userId) throw new BusinessException("ORDER_NOT_FOUND", "order not found", HttpStatus.NOT_FOUND);

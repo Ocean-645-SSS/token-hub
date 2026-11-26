@@ -26,6 +26,9 @@ public class OpenAiCompatibleModelProvider extends HttpModelProvider {
         payload.put("model", request.model());
         payload.put("messages", request.messages());
         payload.put("max_tokens", request.maxTokens());
+        if (request.model().equals("deepseek-flash") || request.model().equals("deepseek-v4-pro")) {
+            payload.put("thinking", Map.of("type", "disabled"));
+        }
         if (request.tools() != null) payload.put("tools", request.tools());
         return payload;
     }

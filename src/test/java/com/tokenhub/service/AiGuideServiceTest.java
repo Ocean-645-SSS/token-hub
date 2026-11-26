@@ -91,6 +91,24 @@ class AiGuideServiceTest {
         verifyNoMoreInteractions(provider);
     }
 
+    @Test void enforcesExplicitChineseBudgetWhenProviderReturnsUnstructuredText() {
+        model.setMaxAttempts(1);
+        TokenPackage affordable = packageItem();
+        affordable.setPrice(new BigDecimal("20.00"));
+        TokenPackage expensive = packageItem();
+        expensive.setPrice(new BigDecimal("20.01"));
+        when(provider.complete(any())).thenReturn(response("Controlled mock response."));
+        when(packages.searchPackages(any())).thenReturn(List.of(affordable, expensive));
+
+        var result = service.recommend(new AiRecommendRequest(
+                "我想要一个不超过20块钱的套餐，用于日常开发", null, null, null, null, null));
+
+        assertEquals(new BigDecimal("20"), result.criteria().maxPrice());
+        assertEquals(List.of(affordable), result.candidates());
+        assertTrue(result.recommendation().contains("预算上限 20 元"));
+        verify(provider).complete(any());
+    }
+
     @Test void doesNotRetryAValidClarificationResponse() {
         when(provider.complete(any())).thenReturn(response("{\"keyword\":null,\"modelCode\":null,\"minPrice\":null,\"maxPrice\":null,\"minTokens\":null,\"maxTokens\":null,\"clarificationQuestion\":\"What is your maximum budget?\"}"));
 

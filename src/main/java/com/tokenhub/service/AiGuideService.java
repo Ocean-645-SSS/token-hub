@@ -21,6 +21,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.Supplier;
+import java.util.regex.Pattern;
 
 @Service
 public class AiGuideService {
@@ -29,6 +30,8 @@ public class AiGuideService {
     private static final int MAX_KEYWORD_LENGTH = 120;
     private static final int MAX_CLARIFICATION_LENGTH = 300;
     private static final long MAX_TOKEN_AMOUNT = 1_000_000_000_000L;
+    private static final Pattern PRICE_CAP = Pattern.compile(
+            "(?:不超过|不高于|最多|上限(?:为|是)?|预算(?:为|是|上限)?)[：:\\s]*[¥￥]?\\s*([0-9]{1,10}(?:\\.[0-9]{1,2})?)\\s*(?:元|块(?:钱)?)(?![0-9])");
     private static final Set<String> INTENT_FIELDS = Set.of(
             "keyword", "modelCode", "minPrice", "maxPrice", "minTokens", "maxTokens", "clarificationQuestion");
 
@@ -48,6 +51,9 @@ public class AiGuideService {
     }
 
     public AiRecommendResponse recommend(AiRecommendRequest request) {
+        BigDecimal budget = explicitBudget(request);
+        request = new AiRecommendRequest(request.requirement(), budget, request.dailyRequests(),
+                request.inputTokensPerRequest(), request.outputTokensPerRequest(), request.days());
         long estimated = estimateTokenUsage(request.dailyRequests(), request.inputTokensPerRequest(),
                 request.outputTokensPerRequest(), request.days());
         String assumption = usageAssumption(request, estimated);
@@ -57,15 +63,25 @@ public class AiGuideService {
             return new AiRecommendResponse(request.requirement(), estimated, assumption, criteria, List.of(), null,
                     true, intent.clarificationQuestion());
         }
-        List<TokenPackage> candidates = packages.searchPackages(criteria);
+        List<TokenPackage> candidates = packages.searchPackages(criteria).stream()
+                .filter(item -> criteria.maxPrice() == null
+                        || (item.getPrice() != null && item.getPrice().compareTo(criteria.maxPrice()) <= 0))
+                .toList();
         if (candidates.isEmpty()) {
             return new AiRecommendResponse(request.requirement(), estimated, assumption, criteria, List.of(),
-                    "No matching package was found in Elasticsearch candidates.", false, null);
+                    budget == null ? "暂未找到符合条件的套餐。"
+                            : "暂未找到符合条件且不超过 " + budget.toPlainString() + " 元的套餐。",
+                    false, null);
         }
+        if (intent.fallback()) {
+            return new AiRecommendResponse(request.requirement(), estimated, assumption, criteria, candidates,
+                    templateRecommendation(request, assumption, candidates), false, null);
+        }
+        String requirement = request.requirement();
         try {
             ModelProvider.ProviderResponse response = completeWithRetry(() -> provider.complete(new ChatCompletionRequest(
                     model.getGuideModel(), List.of(Map.of("role", "user", "content",
-                    recommendationPrompt(request.requirement(), request.budget(), assumption, candidates))), 512, false)));
+                    recommendationPrompt(requirement, budget, assumption, candidates))), 512, false)));
             String recommendation = responseText(response.body());
             if (recommendation.isBlank()) recommendation = templateRecommendation(request, assumption, candidates);
             return new AiRecommendResponse(request.requirement(), estimated, assumption, criteria, candidates,
@@ -74,6 +90,16 @@ public class AiGuideService {
             return new AiRecommendResponse(request.requirement(), estimated, assumption, criteria, candidates,
                     templateRecommendation(request, assumption, candidates), false, null);
         }
+    }
+
+    private BigDecimal explicitBudget(AiRecommendRequest request) {
+        BigDecimal budget = request.budget();
+        var caps = PRICE_CAP.matcher(request.requirement());
+        while (caps.find()) {
+            BigDecimal cap = new BigDecimal(caps.group(1));
+            budget = budget == null ? cap : budget.min(cap);
+        }
+        return budget;
     }
 
     public long estimateTokenUsage(Integer dailyRequests, Long inputTokens, Long outputTokens, Integer days) {
@@ -97,7 +123,7 @@ public class AiGuideService {
                 if (!exception.retryable() || attempt == maxAttempts || !pauseBeforeRetry(attempt)) {
                     log.warn("intent extraction failed; using search fallback after attempt {} (retryable={})",
                             attempt, exception.retryable());
-                    return new IntentExtraction(fallback, null);
+                    return new IntentExtraction(fallback, null, true);
                 }
                 log.warn("retryable intent extraction error on attempt {}/{}", attempt, maxAttempts);
                 continue;
@@ -108,13 +134,13 @@ public class AiGuideService {
             if (attempt == maxAttempts || !pauseBeforeRetry(attempt)) {
                 log.warn("intent extraction response remained invalid after {} attempt(s); using search fallback: {}",
                         attempt, validation.error());
-                return new IntentExtraction(fallback, null);
+                return new IntentExtraction(fallback, null, true);
             }
             log.warn("intent extraction response failed validation on attempt {}/{}: {}",
                     attempt, maxAttempts, validation.error());
             prompt = correctionPrompt(basePrompt, validation.error());
         }
-        return new IntentExtraction(fallback, null);
+        return new IntentExtraction(fallback, null, true);
     }
 
     private IntentExtraction validateModelCodeAvailability(IntentExtraction intent) {
@@ -249,7 +275,11 @@ public class AiGuideService {
         return result.toString();
     }
 
-    private record IntentExtraction(PackageSearchCriteria criteria, String clarificationQuestion) { }
+    private record IntentExtraction(PackageSearchCriteria criteria, String clarificationQuestion, boolean fallback) {
+        private IntentExtraction(PackageSearchCriteria criteria, String clarificationQuestion) {
+            this(criteria, clarificationQuestion, false);
+        }
+    }
     private record IntentValidation(IntentExtraction intent, String error) {
         private static IntentValidation valid(IntentExtraction intent) { return new IntentValidation(intent, null); }
         private static IntentValidation invalid(String error) { return new IntentValidation(null, error); }
