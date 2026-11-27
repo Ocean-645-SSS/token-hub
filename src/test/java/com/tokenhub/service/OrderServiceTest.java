@@ -35,7 +35,8 @@ class OrderServiceTest {
         sequence.verify(orders).insert(argThat(o -> "purchase-1".equals(o.getPurchaseKey())));
         sequence.verify(packages).decreaseStock(3L);
         sequence.verify(messages).insert(argThat(m -> m.getEventType().equals("ORDER_TIMEOUT")));
-        verify(orders).insert(argThat(order -> order.getStatus() == OrderStatus.WAIT_PAY && order.getUserId() == 7L));
+        verify(orders).insert(argThat(order -> order.getStatus() == OrderStatus.WAIT_PAY
+                && order.getUserId() == 7L && "original-model".equals(order.getModelCode())));
     }
 
     @Test void noStockThrowsForTransactionRollback() {
@@ -72,6 +73,6 @@ class OrderServiceTest {
         verifyNoInteractions(packages);
     }
 
-    private TokenPackage packageOf(long id) { TokenPackage value = new TokenPackage(); value.setId(id); value.setPrice(new BigDecimal("19.90")); value.setTokenAmount(1000L); return value; }
+    private TokenPackage packageOf(long id) { TokenPackage value = new TokenPackage(); value.setId(id); value.setModelCode("original-model"); value.setPrice(new BigDecimal("19.90")); value.setTokenAmount(1000L); return value; }
     private Order orderOf(long id, String orderNo) { Order value = new Order(); value.setId(id); value.setOrderNo(orderNo); value.setUserId(7L); value.setPackageId(3L); value.setStatus(OrderStatus.WAIT_PAY); value.setOrderType(com.tokenhub.common.OrderType.NORMAL); return value; }
 }

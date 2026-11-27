@@ -13,7 +13,9 @@ public interface ApiKeyMapper {
 
  @Select("""
      select k.id as apiKeyId, count(r.id) as requestCount,
-            coalesce(sum(case when r.status = 'SUCCESS' then r.total_tokens else 0 end), 0) as settledTokens
+            coalesce(sum(case when r.status = 'SUCCESS'
+                or (r.streaming=true and r.status='BILLING_UNKNOWN' and r.provider_cost_status='KNOWN')
+                then r.total_tokens else 0 end), 0) as settledTokens
      from api_key k
      left join model_request r on r.api_key_id = k.id and r.user_id = k.user_id
          and r.created_at >= timestampadd(DAY, -7, current_timestamp)

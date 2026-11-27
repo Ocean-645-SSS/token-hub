@@ -22,13 +22,14 @@ public class SeckillReservationService {
     private final SeckillInventoryMapper inventory;
     private final SeckillActivityMapper activities;
     private final OrderMapper orders;
+    private final TokenPackageMapper packages;
     private final LocalMessageMapper messages;
     private final ObjectMapper json;
 
     public SeckillReservationService(SeckillReservationMapper reservations, SeckillInventoryMapper inventory,
-            SeckillActivityMapper activities, OrderMapper orders, LocalMessageMapper messages, ObjectMapper json) {
+            SeckillActivityMapper activities, OrderMapper orders, LocalMessageMapper messages, ObjectMapper json, TokenPackageMapper packages) {
         this.reservations = reservations; this.inventory = inventory; this.activities = activities;
-        this.orders = orders; this.messages = messages; this.json = json;
+        this.orders = orders; this.messages = messages; this.json = json; this.packages = packages;
     }
 
     @Transactional
@@ -40,7 +41,14 @@ public class SeckillReservationService {
                 || now.isBefore(activity.getStartTime()) || now.isAfter(activity.getEndTime())) {
             throw new BusinessException("SECKILL_UNAVAILABLE", "activity is unavailable", HttpStatus.CONFLICT);
         }
+        var tokenPackage = packages.findById(event.packageId());
+        if (tokenPackage == null)
+            throw new BusinessException("SECKILL_UNAVAILABLE", "package is unavailable", HttpStatus.CONFLICT);
         SeckillReservation reservation = new SeckillReservation();
+        reservation.setModelCode(tokenPackage.getModelCode());
+        reservation.setOriginalPrice(tokenPackage.getPrice());
+        reservation.setPayPrice(activity.getSeckillPrice());
+        reservation.setTokenAmount(tokenPackage.getTokenAmount());
         reservation.setRequestId(event.requestId()); reservation.setUserId(event.userId());
         reservation.setActivityId(event.activityId()); reservation.setPackageId(event.packageId());
         // The unique user/activity key also survives loss of Redis's participation set.
@@ -91,7 +99,7 @@ public class SeckillReservationService {
         } else if (!"RELEASED".equals(reservation.getState())) {
             throw new IllegalStateException("reservation does not belong to cancelled order");
         }
-        messages.markSent("SECKILL_STOCK_RELEASE", orderNo);
+        orders.markStockReleased(order.getId());
     }
 
     private void release(SeckillReservation reservation) {

@@ -65,6 +65,7 @@ class ModelSettlementTransactionTest {
                 create table model_request (
                   id bigint auto_increment primary key, request_id varchar(64) unique, user_id bigint,
                   api_key_id bigint, model_code varchar(64), reserved_tokens bigint, reservation_active boolean default false,
+                  streaming boolean default false, request_fingerprint char(64), provider_response_id varchar(255), stream_deadline_at timestamp,
                   status varchar(32), provider_code varchar(64), input_tokens bigint, output_tokens bigint, total_tokens bigint,
                   retry_count int default 0, provider_cost_status varchar(32) default 'UNKNOWN', result_reference text,
                   created_at timestamp default current_timestamp, finished_at timestamp
@@ -136,6 +137,7 @@ class ModelSettlementTransactionTest {
         inFlight.setTotalTokens(110L);
         assertTrue(reservations.finish(inFlight));
         assertWallet(-10, 0);
+        assertEquals("model request; credit overage=10", jdbc.queryForObject("select remark from token_ledger", String.class));
         assertEquals(-110L, jdbc.queryForObject("select amount from token_ledger", Long.class));
 
         assertEquals("CREDIT_LIMIT_EXCEEDED", assertThrows(BusinessException.class,
@@ -165,6 +167,86 @@ class ModelSettlementTransactionTest {
         request.setTotalTokens(12L);
         assertFalse(reservations.finish(request));
         assertWallet(100, 0);
+    }
+
+    @Test void activeStreamIgnoresOrdinaryExpiryAndLateAuthoritativeUsageChargesOnce() {
+        ModelRequest request = reserveStream();
+        jdbc.update("update model_request set created_at=timestampadd(MINUTE,-10,current_timestamp) where request_id='stream'");
+
+        var now = java.time.LocalDateTime.now();
+        assertTrue(requests.listExpired(now.minusMinutes(5), now).isEmpty());
+        reservations.expire("stream");
+        assertWallet(70, 30);
+        assertEquals("a".repeat(64), requests.findByRequestId("stream").getRequestFingerprint());
+
+        jdbc.update("update model_request set stream_deadline_at=timestampadd(SECOND,-1,current_timestamp) where request_id='stream'");
+        assertEquals("stream", requests.listExpired(now.minusMinutes(5), java.time.LocalDateTime.now()).get(0).getRequestId());
+        reservations.expire("stream");
+        assertWallet(100, 0);
+        assertEquals(ProviderCostStatus.UNKNOWN, requests.findByRequestId("stream").getProviderCostStatus());
+
+        assertTrue(reservations.checkpointStreamUsage("stream", 8, 4));
+        assertTrue(reservations.checkpointStreamUsage("stream", 8, 4));
+        assertFalse(reservations.checkpointStreamUsage("stream", 8, 5));
+        assertEquals(1, requests.listUnsettledStreamUsage().size());
+        jdbc.execute("alter table token_ledger add constraint reject_consumption check (amount >= 0)");
+        assertThrows(RuntimeException.class, () -> reservations.reconcileStreamUsage("stream", 8, 4));
+        assertWallet(100, 0);
+        assertEquals(ProviderCostStatus.UNKNOWN, requests.findByRequestId("stream").getProviderCostStatus());
+        assertEquals(12L, requests.findByRequestId("stream").getTotalTokens());
+        jdbc.execute("alter table token_ledger drop constraint reject_consumption");
+
+        assertFalse(reservations.reconcileStreamUsage("stream", 8, 5));
+        assertTrue(reservations.reconcileStreamUsage("stream", 8, 4));
+        assertFalse(reservations.reconcileStreamUsage("stream", 8, 4));
+        assertTrue(requests.listUnsettledStreamUsage().isEmpty());
+        assertWallet(88, 0);
+        assertEquals(-12L, jdbc.queryForObject("select amount from token_ledger", Long.class));
+        var saved = requests.findByRequestId("stream");
+        assertEquals(ProviderCostStatus.KNOWN, saved.getProviderCostStatus());
+        assertEquals(ModelRequestStatus.BILLING_UNKNOWN, saved.getStatus());
+        assertFalse(reservations.finish(request));
+    }
+
+    @Test void checkpointSurvivesRollbackAndExpirySettlesAuthoritativeUsage() {
+        ModelRequest request = reserveStream();
+        assertTrue(reservations.checkpointStreamUsage("stream", 8, 4));
+        assertTrue(reservations.checkpointStreamUsage("stream", 8, 4));
+        assertFalse(reservations.checkpointStreamUsage("stream", 8, 5));
+        assertWallet(70, 30);
+
+        request.setStatus(ModelRequestStatus.SUCCESS);
+        jdbc.execute("alter table token_ledger add constraint reject_consumption check (amount >= 0)");
+        assertThrows(RuntimeException.class, () -> reservations.finish(request));
+        assertEquals(12L, requests.findByRequestId("stream").getTotalTokens());
+        assertEquals(ModelRequestStatus.PROCESSING, requests.findByRequestId("stream").getStatus());
+        jdbc.execute("alter table token_ledger drop constraint reject_consumption");
+        jdbc.update("update model_request set stream_deadline_at=timestampadd(SECOND,-1,current_timestamp) where request_id='stream'");
+
+        reservations.expire("stream");
+        assertEquals(ProviderCostStatus.KNOWN, requests.findByRequestId("stream").getProviderCostStatus());
+        assertEquals(ModelRequestStatus.BILLING_UNKNOWN, requests.findByRequestId("stream").getStatus());
+        assertWallet(88, 0);
+        assertFalse(reservations.finish(request));
+        assertFalse(reservations.reconcileStreamUsage("stream", 8, 4));
+        assertEquals(1, jdbc.queryForObject("select count(*) from token_ledger", Integer.class));
+    }
+
+    private ModelRequest reserveStream() {
+        ModelRequest request = new ModelRequest();
+        request.setRequestId("stream");
+        request.setUserId(1L);
+        request.setApiKeyId(1L);
+        request.setModelCode("model");
+        request.setReservedTokens(30L);
+        request.setStatus(ModelRequestStatus.PROCESSING);
+        request.setStreaming(true);
+        request.setRequestFingerprint("a".repeat(64));
+        reservations.freeze(request);
+        request.setProviderCode("vendor");
+        request.setRetryCount(0);
+        assertEquals(1, requests.recordAttempt(request));
+        return request;
     }
 
     private ModelRequest reserve(String id) {

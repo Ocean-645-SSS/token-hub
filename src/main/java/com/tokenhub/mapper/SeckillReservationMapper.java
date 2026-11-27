@@ -6,7 +6,7 @@ import java.time.LocalDateTime;
 import java.util.List;
 
 public interface SeckillReservationMapper {
-    @Insert("insert into seckill_reservation(request_id,user_id,activity_id,package_id,state) values(#{requestId},#{userId},#{activityId},#{packageId},'RESERVED')")
+    @Insert("insert into seckill_reservation(request_id,user_id,activity_id,package_id,model_code,original_price,pay_price,token_amount,state) values(#{requestId},#{userId},#{activityId},#{packageId},#{modelCode},#{originalPrice},#{payPrice},#{tokenAmount},'RESERVED')")
     int insert(SeckillReservation reservation);
 
     @Select("select * from seckill_reservation where request_id=#{id}")

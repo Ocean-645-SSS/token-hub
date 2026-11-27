@@ -59,6 +59,12 @@ Client
 
 3. 安装 Apache JMeter 5.6.3 并确认 `jmeter --version` 可用；随后可按 [JMeter 运行说明](docs/jmeter/README.md)执行三个场景之一。
 
+## 订单模型快照升级
+
+已有库在切换应用前执行 [订单快照迁移](src/main/resources/db/migrations/20261126-order-fulfillment-snapshot.sql) 和 [订单恢复迁移](src/main/resources/db/migrations/20261126-order-recovery.sql)，并先确保已部署秒杀恢复表。安排停写窗口，暂停接新单，使用旧版本处理完未建单的秒杀预占，再停掉旧实例及库存释放消费者，执行迁移后启动新实例。恢复迁移为旧订单按创建时间补齐 15 分钟截止，并回填已完成的库存释放。快照迁移从购买流水回填已发放订单的模型归属，并列出缺少快照的待支付、已支付和发放中订单。按原始成交资料核对并补齐这些订单的 `model_code`，尤其要在恢复履约消费前处理已支付订单。
+
+新订单发放按订单快照入账。历史待支付单缺少快照时会返回订单状态冲突，可取消或在核对后支付。若仍有缺少快照的旧秒杀预占被新版本收到，会进入释放流程。新建库直接使用初始化脚本。
+
 ## 接口示例
 
 启动依赖和 Spring Boot 后，通过 [本地控制台](http://localhost:8080/console/index.html) 打开前端。前端与 API 由同一个进程提供，无需单独启动前端服务。本地种子用户可以直接登录，按「Token 套餐 → 我的订单 → 确认支付 → Token 钱包」检查购买和到账。支付后由后台异步发放额度，可在订单详情刷新状态。开发时修改 `frontend/` 后需重新运行 Maven 资源复制或重启应用。
@@ -93,7 +99,11 @@ ES 索引不能用于交易判定。即使搜索结果短暂过期，下单服�
 
 ## 模型 API 接入
 
-本地接入地址为 `http://127.0.0.1:8080`。`POST /v1/chat/completions` 使用 OpenAI Chat Completions 格式，支持非流式调用。`model` 和 `messages` 必填，可传 `max_tokens`、`tools`，`stream` 可省略或设为 `false`。
+本地接入地址为 `http://127.0.0.1:8080`。`POST /v1/chat/completions` 使用 OpenAI Chat Completions 格式，支持普通 JSON 和 SSE 流式调用。`model` 和 `messages` 必填，可传 `max_tokens`、`tools`，传入 `stream: true` 可接收 SSE，用 `stream_options.include_usage: true` 请求用量尾帧。普通请求可省略 `stream` 或设为 `false`。
+
+启用流式调用前，已有库先执行 [模型流式迁移](src/main/resources/db/migrations/20261127-model-streaming.sql)。上游返回可信最终用量时，网关先持久化，再用原请求的唯一消费流水结算。客户端断开后，网关在流式超时范围内继续读取上游。缺少可信用量的请求标为 `BILLING_UNKNOWN` 并释放冻结。已保存可信用量但结算失败的请求由定时任务重试。
+
+运营侧可通过记录中的 `provider_code` 和 `provider_response_id` 核对供应商用量。已有管理员凭 JWT 向 `POST /api/admin/model-requests/{id}/reconcile-usage` 提交核实后的 `providerResponseId`、`promptTokens`、`completionTokens`。接口校验响应 ID，并复用原流水键补扣。只有拿到可信用量才能结清。相同流式幂等键的已完成请求返回 `STREAM_ALREADY_COMPLETED`，进行中的请求返回 `REQUEST_PROCESSING`。
 
 1. 登录后购买所需模型的套餐并支付，等 Token 到账后，通过 `GET /api/wallet` 查看余额。本地示例使用种子套餐的 `modelCode` `gpt-4o-mini`。
 2. 使用登录 JWT 创建调用 Key。`allowedModels` 填写已购买且已到账的模型代码。保存响应中的 `data.key`，它只在创建响应中出现。可通过 `GET /api/api-keys` 查看已有 Key 的 `allowedModels`。当前没有 `GET /v1/models`，模型代码可从套餐查询结果获取，实际可调用范围还取决于上游配置。
@@ -185,4 +195,4 @@ V1 不实现退款、SSE、微服务/Spring Cloud、真实支付、多 Provider 
 ### 普通购买幂等与订单关闭
 
 `POST /api/orders` 必须携带 `Idempotency-Key`（1–64 位 ASCII 字母、数字、下划线或连字符）。同一次购买重试复用原键，同用户同键返回原订单，换套餐返回 `IDEMPOTENCY_KEY_CONFLICT`；主动复购使用新键。已有数据库先执行 `src/main/resources/db/migrations/2026-09-29-order-purchase-idempotency.sql`（可重复执行，不修改已有订单或初始化数据）。订单插入、条件扣库存和超时 Outbox 同事务提交。
-普通和秒杀订单均写入 `ORDER_TIMEOUT`，经 RabbitMQ TTL + DLX 检查关闭；取消与超时仅允许从 `WAIT_PAY` 迁移，成功后按订单类型回补 MySQL 普通库存或 Redis 秒杀库存。取消接口提交事件后返回，库存异步回补，秒杀参与记录保留。
+普通和秒杀订单在建单时用数据库时间写入 15 分钟支付截止。支付和超时用订单状态与截止时间做条件更新。RabbitMQ TTL + DLX 触发关单检查，定时任务补扫过期订单。回补消息按 Broker confirm 更新发送状态，回补事务分别恢复 MySQL 普通库存或秒杀库存账本，并记录 `stock_released_at`。定时任务补齐未回补的取消订单，秒杀参与记录保留。

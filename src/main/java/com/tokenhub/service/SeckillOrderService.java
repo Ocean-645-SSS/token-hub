@@ -5,11 +5,7 @@ import com.tokenhub.common.OrderType;
 import com.tokenhub.entity.Order;
 import com.tokenhub.entity.LocalMessage;
 import com.tokenhub.mapper.LocalMessageMapper;
-import com.tokenhub.entity.SeckillActivity;
-import com.tokenhub.entity.TokenPackage;
 import com.tokenhub.mapper.OrderMapper;
-import com.tokenhub.mapper.SeckillActivityMapper;
-import com.tokenhub.mapper.TokenPackageMapper;
 import com.tokenhub.messaging.SeckillOrderMessage;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
@@ -20,12 +16,12 @@ import com.tokenhub.profiling.SeckillTrace;
 import java.util.UUID;
 
 @Service public class SeckillOrderService {
-    private final StringRedisTemplate redis; private final OrderMapper orders; private final SeckillActivityMapper activities; private final TokenPackageMapper packages; private final LocalMessageMapper messages;
+    private final StringRedisTemplate redis; private final OrderMapper orders; private final LocalMessageMapper messages;
     private final com.tokenhub.mapper.SeckillReservationMapper reservations;
     private final SeckillReservationService recovery;
-    public SeckillOrderService(StringRedisTemplate redis, OrderMapper orders, SeckillActivityMapper activities, TokenPackageMapper packages, LocalMessageMapper messages,
+    public SeckillOrderService(StringRedisTemplate redis, OrderMapper orders, LocalMessageMapper messages,
             com.tokenhub.mapper.SeckillReservationMapper reservations, SeckillReservationService recovery) {
-        this.redis = redis; this.orders = orders; this.activities = activities; this.packages = packages; this.messages = messages;
+        this.redis = redis; this.orders = orders; this.messages = messages;
         this.reservations = reservations; this.recovery = recovery;
     }
     @Transactional public void create(SeckillOrderMessage message) {
@@ -44,13 +40,18 @@ import java.util.UUID;
             complete(key, existing.getOrderNo(), message.requestId()); return;
         }
         if (!"RESERVED".equals(reservation.getState())) throw new IllegalStateException("order missing for completed reservation");
-        SeckillActivity activity = activities.findById(message.activityId()); TokenPackage tokenPackage = packages.findById(message.packageId());
-        if (activity == null || tokenPackage == null || !activity.getPackageId().equals(message.packageId())) {
-            recovery.scheduleRelease(message.requestId()); return;
+        if (reservation.getModelCode() == null) {
+            // Pre-migration reservations lack reliable historical terms.
+            recovery.scheduleRelease(message.requestId());
+            return;
         }
         Order order = new Order(); order.setOrderNo("ORD" + UUID.randomUUID().toString().replace("-", "").substring(0, 29));
         order.setUserId(message.userId()); order.setPackageId(message.packageId()); order.setOrderType(OrderType.SECKILL); order.setSeckillActivityId(message.activityId()); order.setRequestId(message.requestId());
-        order.setOriginalPrice(tokenPackage.getPrice()); order.setPayPrice(activity.getSeckillPrice()); order.setTokenAmount(tokenPackage.getTokenAmount()); order.setStatus(OrderStatus.WAIT_PAY);
+        order.setModelCode(reservation.getModelCode());
+        order.setOriginalPrice(reservation.getOriginalPrice());
+        order.setPayPrice(reservation.getPayPrice());
+        order.setTokenAmount(reservation.getTokenAmount());
+        order.setStatus(OrderStatus.WAIT_PAY);
         // A concurrent duplicate rolls back and is retried by MQ in a fresh transaction.
         if (orders.insertSeckill(order) != 1) throw new IllegalStateException("order insert failed");
         SeckillTrace.mark(message.requestId(), "t10");

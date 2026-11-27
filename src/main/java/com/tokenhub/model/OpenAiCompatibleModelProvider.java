@@ -5,6 +5,8 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.tokenhub.dto.ChatCompletionRequest;
 import org.springframework.http.HttpHeaders;
 
+import java.io.IOException;
+import java.io.InputStream;
 import java.util.*;
 
 /** One OpenAI-compatible upstream endpoint (OpenAI, DeepSeek, vLLM, ...). */
@@ -31,6 +33,54 @@ public class OpenAiCompatibleModelProvider extends HttpModelProvider {
         }
         if (request.tools() != null) payload.put("tools", request.tools());
         return payload;
+    }
+
+    @Override
+    protected void addStreamOptions(Map<String, Object> payload) {
+        payload.put("stream_options", Map.of("include_usage", true));
+    }
+
+    @Override
+    protected StreamUsage parseStream(InputStream input, StreamSink sink) {
+        ProviderSseReader reader = new ProviderSseReader(input);
+        StreamUsage usage = null;
+        try {
+            for (String data; (data = reader.nextData(sink)) != null;) {
+                if ("[DONE]".equals(data)) return usage;
+                Map<String, Object> chunk = json().readValue(data, new TypeReference<>() {});
+                if (chunk.containsKey("error") || !(chunk.get("choices") instanceof List<?> choices)) {
+                    throw new StreamInterruptedException(usage, null);
+                }
+                if (choices.isEmpty()) {
+                    if (usage == null && chunk.get("usage") instanceof Map<?, ?> stats) {
+                        Long prompt = streamTokenCount(stats.get("prompt_tokens"));
+                        Long completion = streamTokenCount(stats.get("completion_tokens"));
+                        Long total = streamTokenCount(stats.get("total_tokens"));
+                        if (prompt != null && completion != null && total != null
+                                && total >= prompt && total - prompt == completion) {
+                            usage = new StreamUsage(prompt, completion, total);
+                            sink.finalUsage(usage);
+                        }
+                    }
+                    continue;
+                }
+                chunk.remove("usage");
+                try {
+                    sink.chunk(chunk);
+                } catch (IOException e) {
+                    throw new StreamWriteException(e, usage);
+                }
+            }
+        } catch (IOException e) {
+            throw new StreamInterruptedException(usage, e);
+        }
+        throw new StreamInterruptedException(usage, null);
+    }
+
+    private static Long streamTokenCount(Object value) {
+        if (value instanceof Integer count && count >= 0) return count.longValue();
+        if (value instanceof Long count && count >= 0) return count;
+        return null;
     }
 
     @Override protected ProviderResponse parse(String raw) throws Exception {

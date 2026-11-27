@@ -46,12 +46,14 @@ CREATE TABLE IF NOT EXISTS seckill_activity (
 
 CREATE TABLE IF NOT EXISTS orders (
   id BIGINT PRIMARY KEY AUTO_INCREMENT, order_no VARCHAR(32) NOT NULL, user_id BIGINT NOT NULL, package_id BIGINT NOT NULL,
+  model_code VARCHAR(64), pay_deadline_at DATETIME NOT NULL, stock_released_at DATETIME NULL,
   order_type ENUM('NORMAL','SECKILL') NOT NULL, seckill_activity_id BIGINT NULL, request_id VARCHAR(64) NULL, purchase_key VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NULL,
   original_price DECIMAL(10,2) NOT NULL, pay_price DECIMAL(10,2) NOT NULL, token_amount BIGINT NOT NULL,
   status INT NOT NULL CHECK (status IN (101,102,103,201,301,302,401)), created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, paid_at DATETIME NULL, completed_at DATETIME NULL, expired_at DATETIME NULL,
   updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   UNIQUE KEY uk_order_user_purchase_key (user_id, purchase_key), UNIQUE KEY uk_order_no (order_no), UNIQUE KEY uk_request_id (request_id), UNIQUE KEY uk_user_activity (user_id, seckill_activity_id),
-  KEY idx_order_user_id (user_id), KEY idx_order_status (status)
+  KEY idx_order_user_id (user_id), KEY idx_order_status (status),
+  KEY idx_order_payment_deadline (status,pay_deadline_at,id), KEY idx_order_stock_release (status,stock_released_at,id)
 ) ENGINE=InnoDB;
 
 CREATE TABLE IF NOT EXISTS token_wallet (
@@ -77,10 +79,12 @@ CREATE TABLE IF NOT EXISTS model_request (
   id BIGINT PRIMARY KEY AUTO_INCREMENT, request_id VARCHAR(64) NOT NULL, user_id BIGINT NOT NULL, api_key_id BIGINT NOT NULL, model_code VARCHAR(64) NOT NULL, provider_code VARCHAR(64) NULL,
   input_tokens BIGINT NULL, output_tokens BIGINT NULL, total_tokens BIGINT NULL, reserved_tokens BIGINT NOT NULL,
   reservation_active BOOLEAN NOT NULL DEFAULT FALSE,
+  streaming BOOLEAN NOT NULL DEFAULT FALSE, request_fingerprint CHAR(64) NULL, provider_response_id VARCHAR(255) NULL, stream_deadline_at DATETIME(6) NULL,
   status ENUM('PROCESSING','SUCCESS','FAILED','BILLING_UNKNOWN') NOT NULL, retry_count INT NOT NULL DEFAULT 0,
   provider_cost_status ENUM('KNOWN','UNKNOWN') NOT NULL DEFAULT 'UNKNOWN', result_reference TEXT NULL,
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, finished_at DATETIME NULL,
-  UNIQUE KEY uk_model_request_id (request_id), KEY idx_model_request_user (user_id)
+  UNIQUE KEY uk_model_request_id (request_id), KEY idx_model_request_user (user_id),
+  KEY idx_model_request_stream_deadline (status, streaming, stream_deadline_at)
 ) ENGINE=InnoDB;
 
 CREATE TABLE IF NOT EXISTS local_message (
@@ -125,7 +129,8 @@ DEALLOCATE PREPARE purchase_index_stmt;
 -- Run once with API admission and OLD consumers stopped. Rerunnable without resetting balances.
 CREATE TABLE IF NOT EXISTS seckill_reservation (
   request_id VARCHAR(64) PRIMARY KEY, user_id BIGINT NOT NULL, activity_id BIGINT NOT NULL,
-  package_id BIGINT NOT NULL, state VARCHAR(32) NOT NULL, order_no VARCHAR(32) NULL,
+  package_id BIGINT NOT NULL, model_code VARCHAR(64), original_price DECIMAL(10,2), pay_price DECIMAL(10,2), token_amount BIGINT,
+  state VARCHAR(32) NOT NULL, order_no VARCHAR(32) NULL,
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   UNIQUE KEY uk_reservation_user_activity (user_id,activity_id),

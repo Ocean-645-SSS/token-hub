@@ -7,8 +7,10 @@ import org.springframework.http.MediaType;
 import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.web.client.*;
 
+import java.io.InputStream;
 import java.net.ConnectException;
 import java.net.UnknownHostException;
+import java.util.LinkedHashMap;
 import java.util.Map;
 
 import static com.tokenhub.model.ModelProviderException.Kind.*;
@@ -66,6 +68,42 @@ public abstract class HttpModelProvider implements ModelProvider {
         } catch (Exception e) {
             throw new ModelProviderException("provider response failure", OUTCOME_UNKNOWN, e);
         }
+    }
+
+    @Override
+    public final StreamUsage stream(ChatCompletionRequest request, StreamSink sink) {
+        Map<String, Object> payload = new LinkedHashMap<>(buildBody(request));
+        payload.put("stream", true);
+        addStreamOptions(payload);
+        try {
+            return client.post().uri(path()).headers(this::applyHeaders)
+                    .contentType(MediaType.APPLICATION_JSON).accept(MediaType.TEXT_EVENT_STREAM)
+                    .body(payload).exchange((sent, received) -> {
+                        int status = received.getStatusCode().value();
+                        if (!received.getStatusCode().is2xxSuccessful()) {
+                            var kind = status == 429 ? THROTTLED
+                                    : isExplicitOverload(status) ? OVERLOADED
+                                    : status == 408 || status >= 500 ? OUTCOME_UNKNOWN : REQUEST_REJECTED;
+                            throw new ModelProviderException("provider HTTP failure", kind, null);
+                        }
+                        MediaType type = received.getHeaders().getContentType();
+                        if (type == null || !MediaType.TEXT_EVENT_STREAM.isCompatibleWith(type)) {
+                            throw new ModelProviderException("expected provider event stream", OUTCOME_UNKNOWN, null);
+                        }
+                        return parseStream(received.getBody(), sink);
+                    });
+        } catch (ResourceAccessException e) {
+            Throwable cause = e.getMostSpecificCause();
+            var kind = cause instanceof ConnectException || cause instanceof UnknownHostException
+                    ? CONNECT_FAILED : OUTCOME_UNKNOWN;
+            throw new ModelProviderException("provider network failure", kind, e);
+        }
+    }
+
+    protected void addStreamOptions(Map<String, Object> payload) { }
+
+    protected StreamUsage parseStream(InputStream input, StreamSink sink) {
+        throw new ModelProviderException("provider does not support streaming", false, null);
     }
 
     protected abstract String path();

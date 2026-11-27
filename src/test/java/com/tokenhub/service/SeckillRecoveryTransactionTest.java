@@ -44,12 +44,15 @@ class SeckillRecoveryTransactionTest {
         }
         @Bean StringRedisTemplate redis() { return mock(StringRedisTemplate.class, RETURNS_DEEP_STUBS); }
         @Bean SeckillReservationService recovery(SeckillReservationMapper r, SeckillInventoryMapper i,
-                SeckillActivityMapper a, OrderMapper o, LocalMessageMapper m) {
-            return new SeckillReservationService(r, i, a, o, m, new ObjectMapper());
+                SeckillActivityMapper a, OrderMapper o, LocalMessageMapper m, TokenPackageMapper p) {
+            return new SeckillReservationService(r, i, a, o, m, new ObjectMapper(), p);
         }
-        @Bean SeckillOrderService creation(StringRedisTemplate r, OrderMapper o, SeckillActivityMapper a,
-                TokenPackageMapper p, LocalMessageMapper m, SeckillReservationMapper records, SeckillReservationService recovery) {
-            return new SeckillOrderService(r, o, a, p, m, records, recovery);
+        @Bean OrderService orderService(TokenPackageMapper p, OrderMapper o, LocalMessageMapper m) {
+            return new OrderService(p, o, m, mock(TokenGrantHandler.class));
+        }
+        @Bean SeckillOrderService creation(StringRedisTemplate r, OrderMapper o,
+                LocalMessageMapper m, SeckillReservationMapper records, SeckillReservationService recovery) {
+            return new SeckillOrderService(r, o, m, records, recovery);
         }
     }
 
@@ -58,6 +61,8 @@ class SeckillRecoveryTransactionTest {
     @Autowired SeckillOrderService creation;
     @Autowired SeckillReservationMapper records;
     @Autowired SeckillInventoryMapper inventory;
+    @Autowired OrderMapper orders;
+    @Autowired OrderService orderService;
     @Autowired PlatformTransactionManager transactions;
     @Autowired StringRedisTemplate redis;
     private JdbcTemplate jdbc;
@@ -72,7 +77,7 @@ class SeckillRecoveryTransactionTest {
         jdbc.update("insert into seckill_activity values(2,3,9.9,1,?,?,1)",
                 Timestamp.valueOf(LocalDateTime.now(ZoneOffset.UTC).minusHours(1)),
                 Timestamp.valueOf(LocalDateTime.now(ZoneOffset.UTC).plusHours(1)));
-        jdbc.update("insert into token_package(id,name,price,token_amount,status,catalog_version) values(3,'test',19.9,1000,1,1)");
+        jdbc.update("insert into token_package(id,name,model_code,price,token_amount,status,catalog_version) values(3,'test','original-model',19.9,1000,1,1)");
         reset(redis);
     }
 
@@ -102,31 +107,57 @@ class SeckillRecoveryTransactionTest {
         assertEquals(0, jdbc.queryForObject("select count(*) from local_message where event_type='SECKILL_RESERVATION_RELEASE'", Integer.class));
     }
 
-    @Test void invalidPackageSchedulesReleaseInsteadOfLeakingStock() {
-        recovery.reserve(event); jdbc.update("update token_package set status=0 where id=3");
+    @Test void acceptedReservationKeepsOriginalTermsAfterPackageChanges() {
+        recovery.reserve(event);
+        jdbc.update("update token_package set status=0, model_code='other', price=99, token_amount=5 where id=3");
+        jdbc.update("update seckill_activity set seckill_price=8 where id=2");
         creation.create(event);
-        assertEquals("COMPENSATION_PENDING", records.find("r1").getState());
-        recovery.releaseReservation("r1");
-        assertEquals(1, balance()); assertEquals(0, count("orders"));
+        assertEquals("ORDER_CREATED", records.find("r1").getState());
+        assertEquals("original-model", jdbc.queryForObject("select model_code from orders", String.class));
+        assertEquals(1000L, jdbc.queryForObject("select token_amount from orders", Long.class));
+        assertEquals(new java.math.BigDecimal("19.90"), jdbc.queryForObject("select original_price from orders", java.math.BigDecimal.class));
+        assertEquals(new java.math.BigDecimal("9.90"), jdbc.queryForObject("select pay_price from orders", java.math.BigDecimal.class));
+        assertEquals(0, balance());
     }
 
     @Test void cancelledReleaseDoesNotDependOnRedisKeysAndRollbackIsRetryable() {
         recovery.reserve(event); creation.create(event);
         String orderNo = records.find("r1").getOrderNo();
         jdbc.update("update orders set status=102");
-        jdbc.update("insert into local_message(message_id,event_type,biz_id,status) values('release','SECKILL_STOCK_RELEASE',?,0)", orderNo);
+        jdbc.update("insert into local_message(message_id,event_type,biz_id,status) values('release','SECKILL_STOCK_RELEASE',?,1)", orderNo);
         jdbc.update("delete from local_message where event_type='SECKILL_INVENTORY_SYNC'");
         jdbc.execute("alter table local_message add constraint fail_snapshot check(event_type <> 'SECKILL_INVENTORY_SYNC')");
         assertThrows(RuntimeException.class, () -> recovery.releaseOrder(orderNo));
         assertEquals(0, balance()); assertEquals("ORDER_CREATED", records.find("r1").getState());
-        assertEquals(0, jdbc.queryForObject("select status from local_message where message_id='release'", Integer.class));
+        assertNull(jdbc.queryForObject("select stock_released_at from orders", Timestamp.class));
         jdbc.execute("alter table local_message drop constraint fail_snapshot");
         clearInvocations(redis);
         recovery.releaseOrder(orderNo); recovery.releaseOrder(orderNo); recovery.releaseOrder(orderNo);
         assertEquals(1, balance()); assertEquals("RELEASED", records.find("r1").getState());
-        assertEquals(1, jdbc.queryForObject("select status from local_message where message_id='release'", Integer.class));
+        assertNotNull(jdbc.queryForObject("select stock_released_at from orders", Timestamp.class));
         assertEquals(3L, jdbc.queryForObject("select version from seckill_inventory", Long.class));
         verifyNoInteractions(redis);
+    }
+
+    @Test void deadlineRejectsLatePaymentAndRecoveryReturnsNormalStockOnce() {
+        jdbc.update("update token_package set stock=1 where id=3");
+        var order = orderService.create(new com.tokenhub.dto.CreateOrderRequest(3L), 7L, "normal");
+        var waitPay = com.tokenhub.common.OrderStatus.WAIT_PAY;
+        var paid = com.tokenhub.common.OrderStatus.PAID;
+        var expired = com.tokenhub.common.OrderStatus.TIMEOUT_CANCELLED;
+        assertEquals(0, orders.timeout(order.id(), waitPay, expired));
+        assertTrue(orders.expiredUnpaid(0).isEmpty());
+        jdbc.update("update orders set pay_deadline_at=timestampadd(SECOND,-1,current_timestamp) where id=?", order.id());
+        assertEquals(0, orders.pay(order.id(), 7L, waitPay, paid));
+
+        var job = new OrderRecoveryJob(orders, orderService, new StockReleaseService(orders, orderService, recovery));
+        job.recover();
+        assertEquals(expired, orders.findById(order.id()).getStatus());
+        assertNotNull(jdbc.queryForObject("select stock_released_at from orders where id=?", Timestamp.class, order.id()));
+        orderService.releaseStock(order.orderNo());
+        job.recover();
+        assertEquals(1L, jdbc.queryForObject("select stock from token_package where id=3", Long.class));
+        assertEquals(1, jdbc.queryForObject("select count(*) from local_message where event_type='NORMAL_ORDER_STOCK_RELEASE'", Integer.class));
     }
 
     @Test void staleRedisAdmissionCannotOversellLastDurableUnit() throws Exception {

@@ -79,26 +79,23 @@ public class LocalMessagePublisher {
                 SeckillTrace.markAt(message.getBizId(), "p1", cycleStartNanos);
             }
             if (!inFlight.tryAcquire()) break;
-            boolean claimed = !"stock.release".equals(message.getTopic());
-            if (claimed) {
-                long claimStartNanos = System.nanoTime();
-                int claimResult = messages.claim(message.getId());
-                if ("SECKILL_ORDER".equals(message.getEventType())) {
-                    SeckillTrace.markAt(message.getBizId(), "p5", claimStartNanos);
-                    SeckillTrace.markAt(message.getBizId(), "p6", System.nanoTime());
-                }
-                if (claimResult != 1) {
-                    inFlight.release();
-                    continue;
-                }
-                claimedCount++;
+            long claimStartNanos = System.nanoTime();
+            int claimResult = messages.claim(message.getId());
+            if ("SECKILL_ORDER".equals(message.getEventType())) {
+                SeckillTrace.markAt(message.getBizId(), "p5", claimStartNanos);
+                SeckillTrace.markAt(message.getBizId(), "p6", System.nanoTime());
             }
+            if (claimResult != 1) {
+                inFlight.release();
+                continue;
+            }
+            claimedCount++;
 
             long dispatchNanos = System.nanoTime();
             if ("SECKILL_ORDER".equals(message.getEventType())) {
                 SeckillTrace.markAt(message.getBizId(), "p7", dispatchNanos);
             }
-            if (dispatch(message, claimed, dispatchNanos)) {
+            if (dispatch(message, dispatchNanos)) {
                 dispatchedCount++;
             } else {
                 rejectedCount++;
@@ -121,7 +118,7 @@ public class LocalMessagePublisher {
         }
     }
 
-    private boolean dispatch(LocalMessage message, boolean claimed, long dispatchNanos) {
+    private boolean dispatch(LocalMessage message, long dispatchNanos) {
         try {
             publisherExecutor.execute(() -> {
                 long workerStartNanos = System.nanoTime();
@@ -130,15 +127,13 @@ public class LocalMessagePublisher {
                 if ("SECKILL_ORDER".equals(message.getEventType())) {
                     SeckillTrace.markAt(message.getBizId(), "p8", workerStartNanos);
                 }
-                if (claimed) publishClaimed(message);
-                else publishStockRelease(message);
+                publishClaimed(message);
             });
             dispatched.increment();
             return true;
         } catch (RejectedExecutionException exception) {
             rejected.increment();
-            if (claimed) retry(message, exception);
-            else if (messages.recordRetry(message.getId(), properties.retryDelaySeconds()) == 1) retried.increment();
+            retry(message, exception);
             inFlight.release();
             log.warn("publisher executor rejected messageId={}; retry scheduled", message.getMessageId(), exception);
             return false;
@@ -163,33 +158,6 @@ public class LocalMessagePublisher {
         } catch (RuntimeException exception) {
             try { retry(message, exception); }
             finally { inFlight.release(); }
-        }
-    }
-
-    private void publishStockRelease(LocalMessage message) {
-        try {
-            CorrelationData correlation = new CorrelationData(message.getMessageId());
-            rabbit.convertAndSend(RabbitMqConfig.EXCHANGE, message.getTopic(), message.getPayload(), outgoing -> {
-                outgoing.getMessageProperties().setMessageId(message.getMessageId());
-                outgoing.getMessageProperties().setDeliveryMode(MessageDeliveryMode.PERSISTENT);
-                return outgoing;
-            }, correlation);
-            published.increment();
-            correlation.getFuture().whenComplete((confirm, throwable) -> {
-                try {
-                    if (throwable != null || confirm == null || !confirm.isAck() || correlation.getReturned() != null) {
-                        if (correlation.getReturned() != null) {
-                            log.warn("outbox message was returned as unroutable messageId={} replyCode={} replyText={}",
-                                    message.getMessageId(), correlation.getReturned().getReplyCode(), correlation.getReturned().getReplyText());
-                        }
-                        if (messages.recordRetry(message.getId(), properties.retryDelaySeconds()) == 1) retried.increment();
-                    }
-                } finally { inFlight.release(); }
-            });
-        } catch (RuntimeException exception) {
-            try {
-                if (messages.recordRetry(message.getId(), properties.retryDelaySeconds()) == 1) retried.increment();
-            } finally { inFlight.release(); }
         }
     }
 

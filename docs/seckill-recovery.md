@@ -7,7 +7,7 @@
 - `seckill_reservation` 以 `request_id` 唯一标识一次占用，并保留 `user_id + activity_id` 唯一约束。Redis 参与集合丢失也不能重复参与。
 - 建单与补偿都先锁相同预占行。建单、订单超时 Outbox、`ORDER_CREATED` 状态同事务提交；补偿先提交 `COMPENSATION_PENDING` 后，所有迟到建单消息停止建单。
 - 建单临时失败最多尝试 3 次（200ms、400ms 退避），随后拒绝且不重新入原队列，进入专用 DLQ。DLQ 消费者持久化补偿任务；明确的套餐无效也进入同一补偿状态。
-- 失败预占释放、取消订单释放都在 MySQL 事务中将预占改为 `RELEASED`、账本加一、写库存同步 Outbox。取消订单还会同时标记原释放事件完成。回滚则全部回滚；重复消息看见终态不会再加一。
+- 失败预占释放、取消订单释放都在 MySQL 事务中将预占改为 `RELEASED`、账本加一、写库存同步 Outbox。取消订单还会在同一事务记录订单库存释放时间。Publisher 根据 Broker confirm 更新原释放消息发送状态，订单恢复任务补扫未释放的取消订单。回滚则全部回滚；重复消息看见终态不会再加一。
 - Redis 同步读取最新账本，通过 Lua 原子写入“绝对可用量 + 版本”，拒绝较旧版本。重放不会执行 `INCR`。相同版本允许覆盖，以修复只有 Redis 预扣、数据库事务未提交时的低估。
 - 每 30 秒扫描超过 300 秒未建单的预占、待释放预占，并修复尚未结束活动的 Redis 元数据和库存。两项周期可通过 `tokenhub.seckill.recovery-interval-ms`、`tokenhub.seckill.reservation-timeout-seconds` 配置。
 - 查询秒杀结果以 MySQL 为准，Redis 丢失结果键不会让已接受的请求消失。已建单后取消仍可查到原订单号。

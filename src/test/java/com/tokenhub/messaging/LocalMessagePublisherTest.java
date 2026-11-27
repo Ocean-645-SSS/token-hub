@@ -40,11 +40,13 @@ class LocalMessagePublisherTest {
         } finally { executor.shutdown(); }
     }
     @Test
-    void acknowledgedConfirmMarksOnlyClaimedMessageAsSent() throws Exception {
+    void acknowledgedStockReleaseConfirmMarksOnlyClaimedMessageAsSent() throws Exception {
         LocalMessageMapper messages = mock(LocalMessageMapper.class);
         RabbitTemplate rabbit = mock(RabbitTemplate.class);
         StringRedisTemplate redis = mock(StringRedisTemplate.class, RETURNS_DEEP_STUBS);
         LocalMessage message = message(7L);
+        message.setTopic("stock.release");
+        message.setEventType("NORMAL_ORDER_STOCK_RELEASE");
         when(messages.findPending(10)).thenReturn(List.of(message));
         when(messages.claim(7L)).thenReturn(1);
         when(messages.markSentClaimedById(7L)).thenReturn(1);

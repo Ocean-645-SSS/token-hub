@@ -4,21 +4,19 @@ import com.tokenhub.common.LedgerType;
 import com.tokenhub.common.OrderStatus;
 import com.tokenhub.entity.Order;
 import com.tokenhub.entity.TokenLedger;
-import com.tokenhub.entity.TokenPackage;
 import com.tokenhub.entity.TokenWallet;
 import com.tokenhub.mapper.LocalMessageMapper;
 import com.tokenhub.mapper.OrderMapper;
 import com.tokenhub.mapper.TokenLedgerMapper;
-import com.tokenhub.mapper.TokenPackageMapper;
 import com.tokenhub.mapper.TokenWalletMapper;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 @Service public class TokenGrantHandler {
-    private final OrderMapper orders; private final TokenPackageMapper packages; private final TokenWalletMapper wallets;
+    private final OrderMapper orders; private final TokenWalletMapper wallets;
     private final TokenLedgerMapper ledgers; private final LocalMessageMapper messages;
-    public TokenGrantHandler(OrderMapper orders, TokenPackageMapper packages, TokenWalletMapper wallets, TokenLedgerMapper ledgers, LocalMessageMapper messages) {
-        this.orders = orders; this.packages = packages; this.wallets = wallets; this.ledgers = ledgers; this.messages = messages;
+    public TokenGrantHandler(OrderMapper orders, TokenWalletMapper wallets, TokenLedgerMapper ledgers, LocalMessageMapper messages) {
+        this.orders = orders; this.wallets = wallets; this.ledgers = ledgers; this.messages = messages;
     }
     @Transactional public void handle(String orderNo) {
         Order order = orders.findByOrderNo(orderNo);
@@ -28,13 +26,13 @@ import org.springframework.transaction.annotation.Transactional;
         order = orders.findByOrderNo(orderNo);
         if (order.getStatus() != OrderStatus.GRANTING && order.getStatus() != OrderStatus.GRANTED) return;
         if (order.getStatus() == OrderStatus.GRANTING) {
-            TokenPackage tokenPackage = packages.findById(order.getPackageId());
-            if (tokenPackage == null) throw new IllegalStateException("purchased package is missing");
-            wallets.createIfAbsent(order.getUserId(), tokenPackage.getModelCode());
-            TokenWallet wallet = wallets.lockByUserAndModel(order.getUserId(), tokenPackage.getModelCode());
+            String modelCode = order.getModelCode();
+            if (modelCode == null) throw new IllegalStateException("missing order model snapshot for " + orderNo);
+            wallets.createIfAbsent(order.getUserId(), modelCode);
+            TokenWallet wallet = wallets.lockByUserAndModel(order.getUserId(), modelCode);
             long before = wallet.getAvailableToken();
             TokenLedger ledger = new TokenLedger();
-            ledger.setUserId(order.getUserId()); ledger.setModelCode(tokenPackage.getModelCode());
+            ledger.setUserId(order.getUserId()); ledger.setModelCode(modelCode);
             ledger.setBizId("TOKEN_GRANT_ORDER_" + orderNo); ledger.setType(LedgerType.PURCHASE);
             ledger.setAmount(order.getTokenAmount()); ledger.setBalanceBefore(before); ledger.setBalanceAfter(before + order.getTokenAmount());
             ledger.setRemark("grant for order " + orderNo);

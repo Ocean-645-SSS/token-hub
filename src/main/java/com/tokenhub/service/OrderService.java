@@ -30,6 +30,7 @@ import java.util.UUID;
         Order order = new Order();
         order.setOrderNo("ORD" + UUID.randomUUID().toString().replace("-", "").substring(0, 29));
         order.setUserId(userId); order.setPurchaseKey(purchaseKey); order.setPackageId(tokenPackage.getId()); order.setOrderType(OrderType.NORMAL);
+        order.setModelCode(tokenPackage.getModelCode());
         order.setOriginalPrice(tokenPackage.getPrice()); order.setPayPrice(tokenPackage.getPrice());
         order.setTokenAmount(tokenPackage.getTokenAmount()); order.setStatus(OrderStatus.WAIT_PAY);
         if (orders.insert(order) != 1) throw new IllegalStateException("order insert failed");
@@ -46,8 +47,9 @@ import java.util.UUID;
     @Transactional public void releaseStock(String orderNo) {
         Order order = orders.findByOrderNo(orderNo);
         if (order == null || order.getOrderType() != OrderType.NORMAL || (order.getStatus() != OrderStatus.USER_CANCELLED && order.getStatus() != OrderStatus.TIMEOUT_CANCELLED)) return;
-        if (messages.markSent("NORMAL_ORDER_STOCK_RELEASE", orderNo) != 1) return;
-        packages.increaseStock(order.getPackageId());
+        if (orders.markStockReleased(order.getId()) != 1) return;
+        if (packages.increaseStock(order.getPackageId()) != 1)
+            throw new IllegalStateException("missing package for stock release " + orderNo);
     }
     @Transactional public void pay(long id) {
         long userId = requireUser();

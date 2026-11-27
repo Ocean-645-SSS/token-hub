@@ -55,6 +55,7 @@ class ChatCompletionFailoverTest {
                 new ProviderEntry("second", second, 1, new CircuitBreaker(1, 10000), Map.of("public", "vendor-b"))));
         when(requests.recordAttempt(any())).thenReturn(1);
         when(reservations.finish(any())).thenReturn(true);
+        lenient().when(reservations.checkpointStreamUsage(anyString(), anyLong(), anyLong())).thenReturn(true);
         service = new ChatCompletionService(keys, mock(ApiKeyRateLimiter.class), requests, reservations,
                 users, router, new BillingProperties(), new ModelProperties(), new ObjectMapper());
     }
@@ -111,7 +112,54 @@ class ChatCompletionFailoverTest {
 
         // 1000 Chinese + 4 English + 1 punctuation + 10 output + 512 safety margin.
         verify(reservations).freeze(argThat(request -> request.getReservedTokens() == 1527L));
+        verify(first).complete(argThat(request -> request.maxTokens() == 10));
         assertEquals(11L, finishedRequest().getTotalTokens());
+    }
+
+    @Test void sendsTheDefaultOutputLimitToTheProvider() {
+        var noLimit = new ChatCompletionRequest("public", List.of(Map.of("role", "user", "content", "hello")), null, false);
+        when(first.complete(any())).thenReturn(new ModelProvider.ProviderResponse(Map.of("answer", "ok"), 9L, 2L, 11L));
+
+        service.complete("Bearer key", "default-limit", noLimit);
+
+        verify(first).complete(argThat(request -> request.maxTokens() == new ModelProperties().getMaxOutputTokens()));
+    }
+
+    @Test void downstreamDisconnectStillDrainsAndSettlesFinalUsage() throws Exception {
+        var streaming = new ChatCompletionRequest("public", input.messages(), 10, true);
+        var usage = new ModelProvider.StreamUsage(3L, 2L, 5L);
+        when(first.stream(any(), any())).thenAnswer(call -> {
+            var sink = call.<ModelProvider.StreamSink>getArgument(1);
+            sink.chunk(Map.of("delta", "first"));
+            sink.chunk(Map.of("delta", "second"));
+            return usage;
+        });
+        var writes = new java.util.concurrent.atomic.AtomicInteger();
+
+        assertThrows(ModelProvider.StreamWriteException.class, () -> service.stream("Bearer key", "stream", streaming, event -> {
+            writes.incrementAndGet();
+            throw new java.io.IOException("client gone");
+        }));
+
+        assertEquals(1, writes.get());
+        var order = inOrder(reservations);
+        order.verify(reservations).checkpointStreamUsage("stream", 3L, 2L);
+        order.verify(reservations).finish(argThat(r -> r.getStatus() == ModelRequestStatus.SUCCESS && r.getTotalTokens() == 5));
+        verifyNoInteractions(second);
+    }
+
+    @Test void interruptedStreamWithNoUsageNeverRetriesOrDebitsEstimatedUsage() {
+        var streaming = new ChatCompletionRequest("public", input.messages(), 10, true);
+        when(first.stream(any(), any())).thenAnswer(call -> {
+            call.<ModelProvider.StreamSink>getArgument(1).chunk(Map.of("delta", "first"));
+            throw new ModelProviderException("interrupted", THROTTLED, null);
+        });
+        assertEquals("BILLING_UNKNOWN", assertThrows(BusinessException.class,
+                () -> service.stream("Bearer key", "broken", streaming, event -> {})).code());
+        verify(first, times(1)).stream(any(), any());
+        verifyNoInteractions(second);
+        verify(reservations, never()).checkpointStreamUsage(anyString(), anyLong(), anyLong());
+        assertEquals(ModelRequestStatus.BILLING_UNKNOWN, finishedRequest().getStatus());
     }
 
     private ModelRequest finishedRequest() {

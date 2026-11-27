@@ -118,7 +118,7 @@ Java、Spring Boot、MyBatis-Plus、MySQL、Redis、Lua、RabbitMQ、Elasticsear
 先用 Redis Lua 一次性完成：校验活动存在、在有效期内、该用户没参与过、库存还够，满足就库存减一、把用户写进参与集合。通过之后，在 MySQL 同一个事务里写三样：预占记录 `seckill_reservation`（`request_id` 唯一 + `user_id + activity_id` 唯一）、扣减 `seckill_inventory.available_stock`、写建单 Outbox。**事务提交后**才返回 `QUEUING` 和 `requestId`（受理号，用户拿它查进展）。
 
 **第三步：异步建单 = Publisher 发 MQ，消费者锁预占记录建单。**
-消费者先 `SELECT FOR UPDATE` 锁住这条 `RESERVED`（已占位）预占记录，确认它还能建单，再在同一事务里建 `WAIT_PAY` 订单、写超时事件、把预占推进到 `ORDER_CREATED`（已建单）。用户拿 `requestId` 轮询，查到订单号就能去支付；支付后走和普通购买同一条发放链路。
+受理事务同时保存套餐的模型、原价、秒杀价和 Token 数量。消费者复制这份快照建单，受理后的目录变更不影响订单。消费者先 `SELECT FOR UPDATE` 锁住这条 `RESERVED`（已占位）预占记录，确认它还能建单，再在同一事务里建 `WAIT_PAY` 订单、写超时事件、把预占推进到 `ORDER_CREATED`（已建单）。用户拿 `requestId` 轮询，查到订单号就能去支付；支付后走和普通购买同一条发放链路。
 
 ## 四、成果（说得出、也守得住边界）
 
@@ -178,7 +178,7 @@ Java、Spring Boot、MyBatis-Plus、MySQL、Redis、Lua、RabbitMQ、Elasticsear
 ## 三、怎么分步做的（三步）
 
 **第一步：购买入账 = 锁钱包 + 唯一流水，防重复加钱。**
-模拟支付在同一个事务里把订单改成 PAID、写 `TOKEN_GRANT` Outbox。发放消费者 `SELECT FOR UPDATE` 锁住对应钱包，用订单号拼出唯一流水标识（`TOKEN_GRANT_ORDER_订单号`），只有 `insertIgnore` 返回 1（第一次插入成功）才给余额加额度，再推进订单状态。两步在**同一事务**，不会出现"流水提交了、余额没加"的部分成功。
+模拟支付在同一个事务里把订单改成 PAID、写 `TOKEN_GRANT` Outbox。发放消费者用订单快照里的模型和数量确定入账权益，随后 `SELECT FOR UPDATE` 锁住对应钱包，用订单号拼出唯一流水标识（`TOKEN_GRANT_ORDER_订单号`），只有 `insertIgnore` 返回 1（第一次插入成功）才给余额加额度，再推进订单状态。两步在**同一事务**，不会出现"流水提交了、余额没加"的部分成功。
 
 **第二步：调用前 = 幂等登记 + 预冻结（同一 MySQL 事务）。**
 先用请求头 `Idempotency-Key`（幂等键，回答"这是哪一次请求"）登记：同一个键如果已有成功结果，直接返回存的结果，不再调上游。新请求按"估算输入 + maxOutputTokens + 安全余量"算出预冻结量。输入文本按中文、英文和其他字符分别粗估，在**同一个 MySQL 事务**里完成"插入调用记录占位 + 锁钱包 + 冻结额度"，再调上游。
@@ -196,7 +196,7 @@ Java、Spring Boot、MyBatis-Plus、MySQL、Redis、Lua、RabbitMQ、Elasticsear
 
 ## 六、下次优化
 
-> 结算事务性已经收敛（请求状态、钱包、流水同事务提交/回滚，回归测试覆盖重复结算与流水失败回滚）。下一步我会补故障注入测试，验证提交前后进程退出时钱包和流水能否恢复到一致，并把配额（`credit_limit`）超用后暂停账户的边界用例再覆盖一遍。
+> 结算事务性已经收敛（请求状态、钱包、流水同事务提交/回滚，回归测试覆盖重复结算与流水失败回滚）。下一步我会补故障注入测试，验证提交前后进程退出时钱包和流水能否恢复到一致。信用额度用于准入。真实用量使已结算余额跌破信用下限时，消费流水记录本次新增欠额，后续请求需先恢复可用额度。
 
 ## 七、防拷打追问（这组是 JD 主战场，务必背熟）
 
@@ -384,7 +384,7 @@ Java、Spring Boot、MyBatis-Plus、MySQL、Redis、Lua、RabbitMQ、Elasticsear
 ## 三、怎么分步做的（四步）
 
 **第一步：定统一契约 + 写 adapter。**
-`ModelProvider.complete(ChatCompletionRequest) → ProviderResponse`，输入输出都是 OpenAI 形状。OpenAI/DeepSeek 一个 adapter 直通；Claude 单独写一个，做完整消息转换：合并多条 system/developer 消息为独立字段、把图片转成 Anthropic 的 image 块、把函数工具调用及结果转成 tool_use/tool_result，并把 usage 归一成 `totalTokens`（Claude 只有 `input_tokens + output_tokens`，要自己加）。缺省 `max_tokens` 设为 1024，受网关输出上限约束。
+`ModelProvider.complete(ChatCompletionRequest) → ProviderResponse`，输入输出都是 OpenAI 形状。OpenAI/DeepSeek 一个 adapter 直通；Claude 单独写一个，做完整消息转换：合并多条 system/developer 消息为独立字段、把图片转成 Anthropic 的 image 块、把函数工具调用及结果转成 tool_use/tool_result，并把 usage 归一成 `totalTokens`（Claude 只有 `input_tokens + output_tokens`，要自己加）。缺省 `max_tokens` 使用网关配置的输出上限，同一个值用于预冻结和发给上游。
 
 **第二步：抽基类 + 工厂。**
 `HttpModelProvider` 放 HTTP 调用、超时、以及"各家错误码 → retryable"的统一映射；adapter 只写协议翻译。`ProviderAdapterFactory` 按配置里的 `type`（`openai`/`anthropic`）new 对应 adapter——DeepSeek 走 `openai` 类型，零新代码。
@@ -463,3 +463,10 @@ Java、Spring Boot、MyBatis-Plus、MySQL、Redis、Lua、RabbitMQ、Elasticsear
 > 针对单 Provider 无法屏蔽多厂商协议差异、且无故障兜底的问题，抽象统一 `ModelProvider` 接口与 OpenAI 兼容契约，实现 OpenAI/Claude 协议适配与 usage 归一；结合 Provider 注册表、成本+延迟+熔断打分的路由与 `CLOSED/OPEN/HALF_OPEN` 熔断器，实现同模型多 Provider 故障自动切换，并以 `provider_code` 记录实际服务方支撑成本分析。
 
 **第五条可出示的源码**：`model/HttpModelProvider.java`、`model/AnthropicProvider.java`、`model/ProviderAdapterFactory.java`、`routing/ProviderRegistry.java`、`routing/ProviderRouter.java`、`routing/CircuitBreaker.java`、`service/ChatCompletionService.java`（failover 循环）、`migrations/20261120-model-provider-routing.sql`。
+
+
+## 订单恢复追问
+
+**MQ 积压时订单还能支付吗？** 两种订单建单时都用数据库时间写入 15 分钟截止。支付和超时在条件更新里比较数据库当前时间。延时消息和定时补扫触发关单。
+
+**Broker ACK 后库存回补了吗？** ACK 确认投递。回补看订单库存释放时间，它与库存增加在同一个事务提交。定时任务补齐取消后尚未释放的订单。

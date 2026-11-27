@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.tokenhub.dto.ChatCompletionRequest;
 import org.springframework.http.HttpHeaders;
 
+import java.io.InputStream;
 import java.util.*;
 
 /**
@@ -35,6 +36,11 @@ public class AnthropicProvider extends HttpModelProvider {
     @Override protected ProviderResponse parse(String raw) throws Exception {
         Map<String, Object> vendor = json().readValue(raw, new TypeReference<>() { });
         return fromVendorBody(vendor, json());
+    }
+
+    @Override
+    protected StreamUsage parseStream(InputStream input, StreamSink sink) {
+        return new AnthropicStreamDecoder(json(), sink).read(input);
     }
 
     @Override protected boolean isExplicitOverload(int status) {
